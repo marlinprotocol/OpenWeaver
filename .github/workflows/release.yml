@@ -1,0 +1,144 @@
+# Builds the relay network binaries and attaches them to a GitHub Release.
+# Run it by hand from the Actions tab with a tag such as beacon-v1.2.0 or
+# relay_eth-v2.1.0. Pull requests run the build and checks only, so a
+# change to the build is proven before it is merged.
+name: Release binaries
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, <project>-vX.Y.Z with project beacon, relay_eth, bridge_eth or probe_eth (it must already exist)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    outputs:
+      project: ${{ steps.tag.outputs.project }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Check the tag
+        id: tag
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! [[ "$TAG" =~ ^(beacon|relay_eth|bridge_eth|probe_eth)-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::tag must look like beacon-v1.2.0 or relay_eth-v2.1.0, got $TAG"
+            exit 1
+          fi
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null; then
+            echo "::error::tag $TAG does not exist"
+            exit 1
+          fi
+          echo "project=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          echo "version=${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    # On pull requests check is skipped and the build runs on the PR head.
+    if: ${{ !cancelled() && (needs.check.result == 'success' || (github.event_name == 'pull_request' && needs.check.result == 'skipped')) }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            suffix: linux_amd64
+          - runner: ubuntu-24.04-arm
+            suffix: linux_arm64
+    runs-on: ${{ matrix.runner }}
+    # The codebase builds with the Ubuntu 20.04 toolchain (clang 10,
+    # cmake 3.16); newer compilers fail on it. Building there also keeps
+    # the binaries' glibc requirement at 2.31.
+    container: ubuntu:20.04
+    timeout-minutes: 90
+    steps:
+      - name: Install the build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential clang llvm lld cmake autoconf automake libtool \
+            doxygen git python3 ca-certificates file libcurl4-openssl-dev
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build and check the binaries
+        run: tools/release/build.sh "$GITHUB_WORKSPACE/dist"
+
+      - name: Keep the tag's project and write checksums
+        env:
+          PROJECT: ${{ needs.check.outputs.project }}
+          SUFFIX: ${{ matrix.suffix }}
+        run: |
+          cd dist
+          if [ -n "$PROJECT" ]; then
+            find . -maxdepth 1 -type f ! -name "$PROJECT-$SUFFIX" ! -name "BUILD_INFO-$SUFFIX" -delete
+          fi
+          for f in *; do
+            sha256sum "$f" > "$f.sha256"
+          done
+          cat ./*.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ matrix.suffix }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binaries-*
+          path: dist
+          merge-multiple: true
+
+      - name: Attach the binaries to the release
+        env:
+          TAG: ${{ inputs.tag }}
+          PROJECT: ${{ needs.check.outputs.project }}
+          VERSION: ${{ needs.check.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          cat ./*.sha256 > SHA256SUMS
+          rm ./*.sha256
+          cat SHA256SUMS
+          echo "md5, for the marlinctl releases manifest:"
+          md5sum "$PROJECT"-linux_*
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # A published binary is never replaced: its checksum may already be
+            # in the marlinctl manifest, and rebuilds are not bit-identical.
+            # Delete the old assets by hand to upload a new build.
+            existing="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            for f in *; do
+              if grep -qxF "$f" <<< "$existing"; then
+                echo "::error::release $TAG already has $f"
+                exit 1
+              fi
+            done
+            gh release upload "$TAG" ./* -R "$GITHUB_REPOSITORY"
+          else
+            COMMIT="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
+            gh release create "$TAG" ./* -R "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$PROJECT v$VERSION" \
+              --notes "$PROJECT v$VERSION for Linux (x86_64, arm64), built from $COMMIT. Build details are in the BUILD_INFO files and checksums in SHA256SUMS. Needs glibc 2.31 or newer and libcurl4 (\`apt install libcurl4\`)."
+          fi
